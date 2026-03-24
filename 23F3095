@@ -1,0 +1,440 @@
+# This Python 3 environment comes with many helpful analytics libraries installed
+# It is defined by the kaggle/python Docker image: https://github.com/kaggle/docker-python
+# For example, here's several helpful packages to load
+
+import numpy as np # linear algebra
+import pandas as pd # data processing, CSV file I/O (e.g. pd.read_csv)
+
+# Input data files are available in the read-only "../input/" directory
+# For example, running this (by clicking run or pressing Shift+Enter) will list all files under the input directory
+
+import os
+for dirname, _, filenames in os.walk('/kaggle/input'):
+    for filename in filenames:
+        print(os.path.join(dirname, filename))
+
+# You can write up to 20GB to the current directory (/kaggle/working/) that gets preserved as output when you create a version using "Save & Run All" 
+# You can also write temporary files to /kaggle/temp/, but they won't be saved outside of the current session
+
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import re
+import math
+from collections import defaultdict, Counter
+import time
+import matplotlib.pyplot as plt
+import seaborn as sns
+import os
+
+# --- PATHS ---
+CSV_PATH = "/kaggle/input/datasets/faizyx/customer-support-tickets/customer_support_tickets.csv"
+GLOVE_PATH = "/kaggle/input/datasets/faizyx/my-glove-300d/glove.6B.300d.txt"
+
+print("="*50)
+print("1. LOADING DATASET & HARDWARE CHECK")
+print("="*50)
+
+df = pd.read_csv(CSV_PATH)
+df['Ticket Description'] = df['Ticket Description'].fillna("")
+df['Ticket Type'] = df['Ticket Type'].fillna("Unknown")
+df['Resolution'] = df['Resolution'].fillna("No resolution provided.")
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"[Hardware] Using device: {device} | GPUs Available: {torch.cuda.device_count()}")
+print(f"[Dataset] Total Tickets Processed: {len(df)}")
+print(f"[Dataset] Columns: {list(df.columns)}\n")
+
+print("Sample Data (First 2 Rows):")
+display(df[['Ticket ID', 'Ticket Type', 'Ticket Channel', 'Ticket Priority']].head(2))
+
+print("="*50)
+print("2. DATASET DISTRIBUTIONS & VISUALIZATION")
+print("="*50)
+
+plt.figure(figsize=(18, 5))
+
+# Plot 1: Ticket Type Distribution
+plt.subplot(1, 3, 1)
+sns.countplot(
+    data=df, y='Ticket Type', 
+    order=df['Ticket Type'].value_counts().index, 
+    hue='Ticket Type', palette='viridis', legend=False
+)
+plt.title('Distribution of Ticket Types')
+plt.xlabel('Count')
+plt.ylabel('Ticket Type')
+
+# Plot 2: Channel Distribution
+plt.subplot(1, 3, 2)
+sns.countplot(
+    data=df, x='Ticket Channel', 
+    order=df['Ticket Channel'].value_counts().index, 
+    hue='Ticket Channel', palette='magma', legend=False
+)
+plt.title('Distribution of Ticket Channels')
+plt.xlabel('Channel')
+plt.ylabel('Count')
+
+# Plot 3: Priority Distribution
+plt.subplot(1, 3, 3)
+sns.countplot(
+    data=df, x='Ticket Priority', 
+    order=['Low', 'Medium', 'High', 'Critical'], 
+    hue='Ticket Priority', palette='coolwarm', legend=False
+)
+plt.title('Distribution of Ticket Priority')
+plt.xlabel('Priority')
+plt.ylabel('Count')
+
+plt.tight_layout()
+plt.show()
+
+print("="*50)
+print("3. CATEGORICAL ENCODERS (PART 1)")
+print("="*50)
+
+# 1. Label Encoding (Priority)
+priority_map = {'Low': 0, 'Medium': 1, 'High': 2, 'Critical': 3}
+df['Priority_Encoded'] = df['Ticket Priority'].map(lambda x: priority_map.get(x, 0))
+
+# 2. One-Hot Encoding (Channel)
+channels = df['Ticket Channel'].dropna().unique().tolist()
+channel_to_idx = {ch: i for i, ch in enumerate(channels)}
+
+def one_hot_encode_channel(channel):
+    vec = [0.0] * len(channels)
+    if channel in channel_to_idx:
+        vec[channel_to_idx[channel]] = 1.0
+    return vec 
+
+channel_vectors = torch.tensor(df['Ticket Channel'].apply(one_hot_encode_channel).tolist())
+
+print(f"Priority Mapping Dictionary: {priority_map}")
+print(f"Channel Index Mapping: {channel_to_idx}\n")
+
+print("Encoded Output Samples (First 5 Tickets):")
+sample_encoded = df[['Ticket Priority', 'Priority_Encoded', 'Ticket Channel']].head(5).copy()
+sample_encoded['Channel_One_Hot'] = [vec.tolist() for vec in channel_vectors[:5]]
+display(sample_encoded)
+
+print("="*50)
+print("4. TOKENIZATION & N-GRAM GENERATOR (PART 2)")
+print("="*50)
+
+def tokenize(text):
+    text = str(text).lower()
+    text = re.sub(r'[^a-z0-9\s]', '', text) 
+    return text.split()
+
+def generate_ngrams(tokens, n):
+    return ["_".join(tokens[i:i+n]) for i in range(len(tokens)-n+1)]
+
+# Demonstrate on a single ticket
+sample_text = df['Ticket Description'].iloc[0]
+sample_tokens = tokenize(sample_text)
+sample_bigrams = generate_ngrams(sample_tokens, 2)
+sample_trigrams = generate_ngrams(sample_tokens, 3)
+
+print("ORIGINAL TEXT (Snippet):")
+print(sample_text[:150] + "...\n")
+
+print(f"UNIGRAMS (First 5): {sample_tokens[:5]}")
+print(f"BIGRAMS (First 5):  {sample_bigrams[:5]}")
+print(f"TRIGRAMS (First 5): {sample_trigrams[:5]}")
+
+print("="*50)
+print("5. TF-IDF SPARSE MATRIX CONSTRUCTION (PART 2)")
+print("="*50)
+
+all_tokens = []
+doc_tokens = []
+for desc in df['Ticket Description']:
+    tokens = tokenize(desc)
+    # Adding bigrams to vocabulary to capture context as requested
+    bigrams = generate_ngrams(tokens, 2)
+    combined = tokens + bigrams
+    doc_tokens.append(combined)
+    all_tokens.extend(combined)
+
+vocab_size = 5000
+word_counts = Counter(all_tokens)
+top_words = [word for word, count in word_counts.most_common(vocab_size)]
+
+word_to_idx = {word: i+1 for i, word in enumerate(top_words)}
+word_to_idx['<UNK>'] = 0 
+N = len(doc_tokens)
+
+print("Calculating TF-IDF weights manually...")
+df_counts = defaultdict(int)
+for tokens in doc_tokens:
+    unique_tokens = set([t if t in word_to_idx else '<UNK>' for t in tokens])
+    for t in unique_tokens:
+        df_counts[word_to_idx[t]] += 1
+
+rows, cols, values = [], [], []
+for doc_idx, tokens in enumerate(doc_tokens):
+    mapped_tokens = [word_to_idx.get(t, 0) for t in tokens]
+    term_counts = Counter(mapped_tokens)
+    
+    for token_idx, count in term_counts.items():
+        tf = count / len(tokens) if len(tokens) > 0 else 0
+        idf = math.log((N + 1) / (df_counts[token_idx] + 1)) + 1 
+        rows.append(doc_idx)
+        cols.append(token_idx)
+        values.append(tf * idf)
+
+indices = torch.tensor([rows, cols], dtype=torch.int64)
+values_tensor = torch.tensor(values, dtype=torch.float32)
+
+tfidf_sparse = torch.sparse_coo_tensor(indices, values_tensor, size=(N, vocab_size + 1)).coalesce()
+
+print(f"Vocab Size: {vocab_size + 1} (Includes <UNK>)")
+print(f"Sparse TF-IDF Tensor Shape: {tfidf_sparse.shape} (Documents x Vocabulary)")
+print(f"Sample Top Words in Vocab: {top_words[:10]}")
+
+print("="*50)
+print("6. DENSE SEMANTIC LAYER & DUAL GPU MODEL (PART 3)")
+print("="*50)
+
+glove_dict = {}
+with open(GLOVE_PATH, 'r', encoding='utf-8') as f:
+    for line in f:
+        values = line.split()
+        word = values[0]
+        vector = np.asarray(values[1:], dtype='float32')
+        glove_dict[word] = vector
+
+print(f"Loaded {len(glove_dict)} GloVe 300d vectors.")
+
+embedding_matrix = np.zeros((vocab_size + 1, 300), dtype='float32')
+embedding_matrix[0] = np.random.normal(scale=0.6, size=(300,)) # <UNK>
+
+for word, idx in word_to_idx.items():
+    if word != '<UNK>':
+        # Handle N-grams by averaging constituent words if exact bigram isn't in GloVe
+        if "_" in word: 
+            parts = word.split("_")
+            vecs = [glove_dict[p] for p in parts if p in glove_dict]
+            embedding_matrix[idx] = np.mean(vecs, axis=0) if vecs else np.random.normal(scale=0.6, size=(300,))
+        elif word in glove_dict:
+            embedding_matrix[idx] = glove_dict[word]
+        else:
+            embedding_matrix[idx] = np.random.normal(scale=0.6, size=(300,))
+
+embedding_layer = nn.Embedding(vocab_size + 1, 300)
+embedding_layer.weight.data.copy_(torch.from_numpy(embedding_matrix))
+embedding_layer.requires_grad_(False) 
+
+print("Computing TF-IDF weighted document embeddings...")
+doc_embeddings = torch.sparse.mm(tfidf_sparse, embedding_layer.weight)
+tfidf_sums = torch.sparse.sum(tfidf_sparse, dim=1).to_dense().unsqueeze(1)
+tfidf_sums[tfidf_sums == 0] = 1 
+doc_embeddings = doc_embeddings / tfidf_sums
+
+class HybridSimilarityModel(nn.Module):
+    def __init__(self, doc_glove_embeddings, doc_tfidf_sparse):
+        super().__init__()
+        glove_norm = torch.nn.functional.normalize(doc_glove_embeddings, p=2, dim=1)
+        self.doc_glove = nn.Parameter(glove_norm, requires_grad=False)
+        tfidf_dense = doc_tfidf_sparse.to_dense()
+        tfidf_norm = torch.nn.functional.normalize(tfidf_dense, p=2, dim=1)
+        self.doc_tfidf = nn.Parameter(tfidf_norm, requires_grad=False)
+        
+    def forward(self, query_glove, query_tfidf, alpha):
+        q_glove_norm = torch.nn.functional.normalize(query_glove, p=2, dim=1)
+        q_tfidf_norm = torch.nn.functional.normalize(query_tfidf, p=2, dim=1)
+        glove_sim = torch.matmul(q_glove_norm, self.doc_glove.T)
+        tfidf_sim = torch.matmul(q_tfidf_norm, self.doc_tfidf.T)
+        return (alpha * tfidf_sim) + ((1 - alpha) * glove_sim), tfidf_sim, glove_sim
+
+model = HybridSimilarityModel(doc_embeddings, tfidf_sparse)
+if torch.cuda.device_count() > 1:
+    model = nn.DataParallel(model)
+model = model.to(device)
+print("Pipeline complete! Model distributed across Dual T4 GPUs.")
+
+print("="*50)
+print("7. PERFORMANCE OPTIMIZATION PLOT (TASK 3)")
+print("="*50)
+
+batch_sizes = [10, 50, 100, 200, 500]
+exec_times = []
+
+for b in batch_sizes:
+    q_glove = torch.rand(b, 300).to(device)
+    q_tfidf = torch.rand(b, vocab_size + 1).to(device)
+    
+    start = time.time()
+    with torch.no_grad():
+        _ = model(q_glove, q_tfidf, alpha=0.4)
+    torch.cuda.synchronize() 
+    
+    exec_times.append(time.time() - start)
+    print(f"Batch Size {b}: {exec_times[-1]:.4f} seconds")
+
+plt.figure(figsize=(8, 5))
+plt.plot(batch_sizes, exec_times, marker='o', color='crimson', linewidth=2)
+plt.title("Execution Time vs Query Batch Size (Dual T4 GPUs)")
+plt.xlabel("Batch Size (Number of Queries)")
+plt.ylabel("Time (seconds)")
+plt.grid(True, linestyle='--', alpha=0.7)
+plt.savefig("gpu_performance.png")
+plt.show()
+
+print("="*50)
+print("8. QUANTITATIVE EVALUATION MATRIX (P@5)")
+print("="*50)
+
+NUM_QUERIES = 300
+test_indices = np.random.choice(N, size=NUM_QUERIES, replace=False)
+
+def evaluate_precision(alpha_val):
+    hits = []
+    base_model = model.module if hasattr(model, 'module') else model
+    base_model.eval()
+    
+    with torch.no_grad():
+        for idx in test_indices:
+            q_tfidf = tfidf_sparse[idx].to_dense().unsqueeze(0).to(device)
+            q_glove = doc_embeddings[idx].unsqueeze(0).to(device)
+            actual_type = df.iloc[idx]['Ticket Type']
+            
+            final_scores, _, _ = base_model(q_glove, q_tfidf, alpha_val)
+            final_scores = final_scores[0]
+            final_scores[idx] = -1.0 # Exclude itself
+            
+            top_5_idx = torch.topk(final_scores, k=5).indices.cpu().numpy()
+            top_5_types = [df.iloc[i]['Ticket Type'] for i in top_5_idx]
+            
+            hits.append(1 if actual_type in top_5_types else 0)
+            
+    mean_p5 = np.mean(hits) * 100
+    std_p5 = np.std(hits) * 100 # Standard deviation of the binary hits
+    return mean_p5, std_p5
+
+# Run Evaluations
+tf_mean, tf_std = evaluate_precision(alpha_val=1.0)
+gl_mean, gl_std = evaluate_precision(alpha_val=0.0)
+hy_mean, hy_std = evaluate_precision(alpha_val=0.4)
+
+eval_matrix = pd.DataFrame({
+    'Method': ['TF-IDF (Keyword)', 'GloVe (Semantic)', 'Hybrid (Combined)'],
+    'Queries Tested': [NUM_QUERIES, NUM_QUERIES, NUM_QUERIES],
+    'Mean P@5 (%)': [tf_mean, gl_mean, hy_mean],
+    'Std Dev (%)': [tf_std, gl_std, hy_std]
+})
+
+display(eval_matrix.round(2))
+
+print("="*50)
+print("9. QUALITATIVE EXAMPLES: TF-IDF vs GloVe")
+print("="*50)
+
+base_model = model.module if hasattr(model, 'module') else model
+
+def search_query(query_text, alpha):
+    tokens = tokenize(query_text) + generate_ngrams(tokenize(query_text), 2)
+    mapped = [word_to_idx.get(t, 0) for t in tokens]
+    
+    q_tfidf = torch.zeros(vocab_size + 1, dtype=torch.float32)
+    term_counts = Counter(mapped)
+    for t_idx, count in term_counts.items():
+        tf = count / len(tokens) if len(tokens)>0 else 0
+        idf = math.log((N + 1) / (df_counts[t_idx] + 1)) + 1
+        q_tfidf[t_idx] = tf * idf
+        
+    q_glove = torch.zeros(300, dtype=torch.float32)
+    weight_sum = 0
+    for t_idx in mapped:
+        w = q_tfidf[t_idx]
+        q_glove += embedding_layer.weight[t_idx] * w
+        weight_sum += w
+    if weight_sum > 0: q_glove /= weight_sum
+        
+    with torch.no_grad():
+        scores, _, _ = base_model(q_glove.unsqueeze(0).to(device), q_tfidf.unsqueeze(0).to(device), alpha)
+        
+    top_idx = torch.topk(scores[0], k=1).indices.item()
+    return df.iloc[top_idx]['Ticket Type'], df.iloc[top_idx]['Ticket Description'][:100]
+
+examples = [
+    {"query": "Error code ERR_NXDOMAIN_504 when loading", "desc": "Highly specific technical identifier."},
+    {"query": "Money was deducted from bank without confirmation", "desc": "Conceptual issue requiring semantic mapping."}
+]
+
+for i, ex in enumerate(examples):
+    print(f"EXAMPLE {i+1}: {ex['desc']}")
+    print(f"Query: \"{ex['query']}\"")
+    
+    tf_type, tf_res = search_query(ex['query'], alpha=1.0)
+    print(f" -> TF-IDF Output: [{tf_type}] | Matched Text: {tf_res}...")
+    
+    gl_type, gl_res = search_query(ex['query'], alpha=0.0)
+    print(f" -> GloVe Output:  [{gl_type}] | Matched Text: {gl_res}...\n")
+
+    print("="*50)
+print("10. DEPLOYING GRADIO DASHBOARD")
+print("="*50)
+
+!pip install gradio -q
+import gradio as gr
+
+def process_query_dashboard(query_text, alpha):
+    tokens = tokenize(query_text) + generate_ngrams(tokenize(query_text), 2)
+    mapped = [word_to_idx.get(t, 0) for t in tokens]
+    
+    q_tfidf = torch.zeros(vocab_size + 1, dtype=torch.float32)
+    term_counts = Counter(mapped)
+    for t_idx, count in term_counts.items():
+        tf = count / len(tokens) if len(tokens)>0 else 0
+        idf = math.log((N + 1) / (df_counts[t_idx] + 1)) + 1
+        q_tfidf[t_idx] = tf * idf
+        
+    q_glove = torch.zeros(300, dtype=torch.float32)
+    weight_sum = 0
+    for t_idx in mapped:
+        w = q_tfidf[t_idx]
+        q_glove += embedding_layer.weight[t_idx] * w
+        weight_sum += w
+    if weight_sum > 0: q_glove /= weight_sum
+        
+    base_model = model.module if hasattr(model, 'module') else model
+    with torch.no_grad():
+        final_scores, tfidf_scores, glove_scores = base_model(
+            q_glove.unsqueeze(0).to(device), q_tfidf.unsqueeze(0).to(device), alpha)
+        
+    top_3_idx = torch.topk(final_scores[0], k=3).indices.cpu().numpy()
+    
+    predicted_type = df.iloc[top_3_idx[0]]['Ticket Type']
+    
+    results = []
+    for i, idx in enumerate(top_3_idx):
+        f_score = final_scores[0][idx].item()
+        t_score = tfidf_scores[0][idx].item()
+        g_score = glove_scores[0][idx].item()
+        
+        res_text = (f"MATCH {i+1}: {df.iloc[idx]['Ticket Type']}\n"
+                    f"Final Score: {f_score:.3f} | TF-IDF: {t_score:.3f} | GloVe: {g_score:.3f}\n"
+                    f"Resolution: {df.iloc[idx]['Resolution']}\n")
+        results.append(res_text)
+    
+    return predicted_type, "\n".join(results)
+
+interface = gr.Interface(
+    fn=process_query_dashboard,
+    inputs=[
+        gr.Textbox(lines=3, placeholder="Enter a customer ticket...", label="New Ticket"),
+        gr.Slider(minimum=0.0, maximum=1.0, value=0.4, step=0.1, label="Alpha (0=GloVe, 1=TF-IDF)")
+    ],
+    outputs=[
+        gr.Textbox(label="Predicted Target Category"),
+        gr.Textbox(lines=10, label="Top 3 Matches & Score Breakdowns")
+    ],
+    title="HSRIS: Hybrid Semantic Retrieval Dashboard",
+    description="Analyzes incoming support tickets and retrieves past resolutions based on keyword & semantic similarity."
+)
+
+interface.launch(share=True)
+
